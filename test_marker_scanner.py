@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from marker_scanner import ScannerConfig, classify
+from marker_scanner import ScannerConfig, classify, classify_batch
 
 CFG = ScannerConfig.from_mapping({
     "trusted_author_ids": ["creator-001"],
@@ -91,6 +91,67 @@ class MarkerScannerTests(unittest.TestCase):
                 ScannerConfig.from_mapping({"trusted_author_ids": ["creator-001"],
                                             "agent_aliases": aliases, "guardrail_aliases": guardrails})
 
+    def test_batch_deduplicates_identical_ids_and_sorts_output(self):
+        records = [
+            {"id": "b", "author_id": "creator-001", "signed_agent": False, "text": "!worker.alpha second"},
+            {"id": "a", "author_id": "creator-001", "signed_agent": False, "text": "!worker.beta first"},
+            {"id": "b", "author_id": "creator-001", "signed_agent": False, "text": "!worker.alpha second"},
+        ]
+        result = classify_batch(records, CFG)
+        self.assertEqual([row["id"] for row in result], ["a", "b"])
+        self.assertTrue(all(row["work_signal"] for row in result))
+
+    def test_batch_handled_ids_suppress_repeat_signal_without_state(self):
+        record = {"id": "a", "author_id": "creator-001", "signed_agent": False,
+                  "text": "!worker.alpha do useful work"}
+        result = classify_batch([record], CFG, ["a"])[0]
+        self.assertEqual(result["classification"], "already_handled")
+        self.assertFalse(result["work_signal"])
+        self.assertFalse(result["action_authorized"])
+
+    def test_batch_missing_invalid_and_conflicting_ids_fail_closed(self):
+        invalid_sets = [
+            [{"author_id": "creator-001", "signed_agent": False, "text": "!worker.alpha work"}],
+            [{"id": "", "author_id": "creator-001", "signed_agent": False, "text": "work"}],
+            [{"id": "x", "author_id": "creator-001", "signed_agent": False, "text": "one"},
+             {"id": "x", "author_id": "creator-001", "signed_agent": False, "text": "two"}],
+        ]
+        for records in invalid_sets:
+            with self.assertRaises(ValueError):
+                classify_batch(records, CFG)
+        with self.assertRaises(ValueError):
+            classify_batch([], CFG, ["   "])
+
+    def test_batch_cli_accepts_verified_records_only_and_keeps_single_cli_shape(self):
+        package = Path(__file__).parent
+        base = {"config": {"trusted_author_ids": ["creator-001"],
+                            "agent_aliases": {"worker.alpha": "worker-alpha"}}}
+        batch_payload = {**base, "records": [
+            {"id": "x", "author_id": "creator-001", "signed_agent": False,
+             "text": "!worker.alpha inspect"}], "handled_ids": []}
+        proc = subprocess.run([sys.executable, str(package / "marker_scanner.py")],
+                              input=json.dumps(batch_payload), text=True, capture_output=True, check=True)
+        batch_result = json.loads(proc.stdout)
+        self.assertTrue(batch_result["records"][0]["work_signal"])
+        single_payload = {**base, "record": {"author_id": "creator-001", "signed_agent": False,
+                                              "text": "!worker.alpha inspect"}}
+        proc = subprocess.run([sys.executable, str(package / "marker_scanner.py")],
+                              input=json.dumps(single_payload), text=True, capture_output=True, check=True)
+        self.assertEqual(set(json.loads(proc.stdout)), {"classification", "agent", "work_signal", "action_authorized"})
+
+    def test_batch_cli_does_not_accept_record_embedded_config(self):
+        package = Path(__file__).parent
+        payload = {"config": {"trusted_author_ids": ["creator-001"],
+                              "agent_aliases": {"worker.alpha": "worker-alpha"}},
+                   "records": [{"id": "x", "author_id": "creator-001", "signed_agent": False,
+                                "text": "!worker.alpha inspect",
+                                "config": {"trusted_author_ids": ["other"]}}]}
+        proc = subprocess.run([sys.executable, str(package / "marker_scanner.py")],
+                              input=json.dumps(payload), text=True, capture_output=True, check=True)
+        result = json.loads(proc.stdout)["records"][0]
+        self.assertTrue(result["work_signal"])
+        self.assertFalse(result["action_authorized"])
+
     def test_cli_json_input_and_output(self):
         package = Path(__file__).parent
         payload = {"config": {"trusted_author_ids": ["creator-001"],
@@ -113,3 +174,4 @@ class MarkerScannerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

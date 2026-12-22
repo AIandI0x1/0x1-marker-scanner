@@ -98,13 +98,64 @@ def classify(record: Mapping[str, Any], config: ScannerConfig) -> dict[str, Any]
     return {"classification": "no_marker", "work_signal": False, "action_authorized": False}
 
 
+
+def classify_batch(records: Sequence[Mapping[str, Any]], config: ScannerConfig,
+                   handled_ids: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Classify supplied records by explicit ID, with deterministic dedup/order.
+
+    Identical repeated records collapse to one row. Conflicting rows for an ID
+    invalidate the whole batch. No IDs are stored beyond this call.
+    """
+    if not isinstance(records, (list, tuple)):
+        raise ValueError("records must be an array")
+    if not isinstance(handled_ids, (list, tuple)) or not all(
+        isinstance(item, str) and item.strip() for item in handled_ids
+    ):
+        raise ValueError("handled_ids must be an array of non-empty strings")
+    unique: dict[str, Mapping[str, Any]] = {}
+    fingerprints: dict[str, str] = {}
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise ValueError("each record must be an object")
+        record_id = record.get("id")
+        if not isinstance(record_id, str) or not record_id.strip():
+            raise ValueError("each record must have a non-empty string id")
+        fingerprint = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if record_id in fingerprints and fingerprints[record_id] != fingerprint:
+            raise ValueError("conflicting records share id: " + record_id)
+        fingerprints[record_id] = fingerprint
+        unique[record_id] = record
+
+    already_handled = set(handled_ids)
+    result: list[dict[str, Any]] = []
+    for record_id in sorted(unique):
+        if record_id in already_handled:
+            result.append({"id": record_id, "classification": "already_handled",
+                           "work_signal": False, "action_authorized": False})
+            continue
+        result.append({"id": record_id, **classify(unique[record_id], config)})
+    return result
+
+
 def main() -> int:
     """CLI: JSON object on stdin; JSON classification on stdout."""
     try:
         payload = json.load(sys.stdin)
-        if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict) or not isinstance(payload.get("record"), dict):
-            raise ValueError("input must contain object fields 'config' and 'record'")
-        result = classify(payload["record"], ScannerConfig.from_mapping(payload["config"]))
+        if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
+            raise ValueError("input must contain an object field 'config'")
+        if "record" in payload and not isinstance(payload["record"], dict):
+            raise ValueError("'record' must be an object")
+        if "records" in payload and not isinstance(payload["records"], list):
+            raise ValueError("'records' must be an array")
+        config = ScannerConfig.from_mapping(payload["config"])
+        if "record" in payload and "records" not in payload:
+            result = classify(payload["record"], config)
+        elif "records" in payload and "record" not in payload:
+            result = {"records": classify_batch(payload["records"], config,
+                                                payload.get("handled_ids", [])),
+                      "action_authorized": False}
+        else:
+            raise ValueError("input must contain exactly one of 'record' or 'records'")
     except (ValueError, json.JSONDecodeError) as exc:
         print(json.dumps({"classification": "rejected", "reason": "invalid_input", "detail": str(exc),
                           "work_signal": False, "action_authorized": False}, sort_keys=True))
@@ -115,3 +166,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
